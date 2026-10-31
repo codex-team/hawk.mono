@@ -4,10 +4,11 @@
 
 ## Структура плана
 
-План разбит на **две части**:
+План разбит на **три части**:
 
 - **I. MVP** — что реализовано и актуальное состояние
-- **II. SECOND ITERATION** — задачи для следующей итерации (вынесены в конец документа)
+- **II. REFACTORING** — перенос `installationId` на workspace, OAuth на user (см. [описание проблемы](./task-managers-integration-github-installation-refactoring.md)). Делается **до** третьей итерации.
+- **III. THIRD ITERATION** — задачи для следующей итерации (после рефакторинга)
 
 ---
 
@@ -1085,13 +1086,347 @@ yarn add @octokit/rest @octokit/auth-app @octokit/auth-oauth-app jsonwebtoken
 
 ---
 
-## II. SECOND ITERATION
+## II. Refactoring: перенос installationId на workspace, OAuth на user
 
-Задачи для следующей итерации после MVP.
+> **Контекст проблемы:** см. [task-managers-integration-github-installation-refactoring.md](./task-managers-integration-github-installation-refactoring.md)
+>
+> **Суть:** GitHub выдаёт `installationId` на организацию/аккаунт, а не на проект. Сейчас мы храним его в `project.taskManager.config`, из-за чего повторное подключение другого репозитория к другому проекту (того же или другого воркспейса) не работает — GitHub не вызывает callback повторно.
+>
+> **Решение:** хранить installations на уровне workspace, OAuth-данные на уровне user.
+>
+> **Важно:** GitHubService уже вынесен в переиспользуемый пакет `kit/packages/github` (экспорт через `kit/packages/github/src/index.ts`, реализация в `kit/packages/github/src/service.ts`). Рефакторинг делается поверх этого общего сервиса — и API, и Workers используют его.
 
 ---
 
-### II.1. Кнопки "Create an Issue" и "Fix with Copilot" на странице Event (Garage)
+### II.1. Types — обновление типов (`@hawk.so/types`)
+
+**Файлы:**
+- `types/src/dbScheme/workspace.ts` (обновить или создать)
+- `types/src/dbScheme/project.ts` (обновить)
+- `types/src/dbScheme/user.ts` (обновить или создать)
+- `types/index.ts` (обновить экспорты)
+
+**Действия:**
+
+#### II.1.1. Добавить типы для workspace-level installations
+
+```typescript
+/**
+ * GitHub App installation record stored at workspace level.
+ * One workspace can have multiple installations
+ * (e.g. client's GitHub org + personal account).
+ */
+export interface GitHubInstallation {
+  installationId: number;
+
+  account: {
+    id: number;
+    login: string;
+    type: 'User' | 'Organization';
+  };
+
+  connectedByHawkUserId: string;
+  connectedAt: Date;
+  updatedAt: Date;
+
+  delegatedUser: {
+    hawkUserId: string;
+    githubUserId: number;
+    githubLogin: string;
+    status: 'active' | 'missing' | 'revoked';
+  };
+}
+
+export interface WorkspaceGitHubIntegration {
+  installations: GitHubInstallation[];
+}
+```
+
+Добавить в `WorkspaceDBScheme`:
+```typescript
+integrations?: {
+  github?: WorkspaceGitHubIntegration;
+};
+```
+
+#### II.1.2. Добавить типы для user-level GitHub authorizations
+
+```typescript
+/**
+ * GitHub OAuth authorization stored at user level.
+ * accessToken is NOT stored — obtained via refreshToken each time.
+ */
+export interface GitHubAuthorization {
+  githubUserId: number;
+  githubLogin: string;
+
+  refreshToken: string;
+  refreshTokenExpiresAt: Date;
+
+  tokenCreatedAt: Date;
+  tokenLastValidatedAt: Date | null;
+
+  status: 'active' | 'revoked';
+}
+```
+
+Добавить в `UserDBScheme`:
+```typescript
+githubAuthorizations?: GitHubAuthorization[];
+```
+
+#### II.1.3. Обновить типы project-level
+
+- Убрать `delegatedUser` из `TaskManagerConfig.config` (если был)
+- Добавить JSDoc-комментарий к `installationId`: это копия из workspace для оптимизации воркера
+- Добавить `repoLanguage?: string` в `config`
+
+---
+
+### II.2. API — обновление роутов и сервиса
+
+**Файлы:**
+- `api/src/integrations/github/routes.ts`
+- `kit/packages/github/src/service.ts` (общий GitHubService)
+- `api/src/resolvers/project.js`
+- `api/src/resolvers/workspace.js` (если существует)
+- `api/src/typeDefs/` (обновить GraphQL схемы)
+
+#### II.2.1. Обновить `GET /integration/github/connect`
+
+**Было:** принимает `projectId`, сохраняет state с `projectId`
+
+**Стало:** принимает `workspaceId` (и опционально `projectId` для redirect после)
+
+- Изменить query параметр: `?workspaceId=${workspaceId}&projectId=${projectId}`
+- В state сохранять `{ workspaceId, projectId, userId }`
+- Добавить проверку: если у workspace уже есть installations → не редиректить на GitHub install, а вернуть информацию о существующих installations (или сразу список репо)
+- Для сценария C (другой workspace): проверить `user.githubAuthorizations`:
+  - Если OAuth есть → вызвать GitHub API `GET /user/installations` и вернуть найденные installations
+  - Если OAuth нет → вернуть URL для OAuth (не install)
+
+#### II.2.2. Обновить `GET /integration/github/callback`
+
+**Было:** сохраняет `installationId` в project
+
+**Стало:** сохраняет installation в workspace, затем перенаправляет в Garage
+
+- Извлечь `workspaceId` из state
+- Запросить у GitHub метаданные installation (account login/type/id)
+- Сохранить installation в `workspace.integrations.github.installations[]`
+- НЕ сохранять ничего в project (привязка repo делается отдельно, через Repo Picker)
+- Redirect в Garage: `/project/<projectId>/settings/task-manager?installation=success`
+
+#### II.2.3. Добавить/обновить `GET /integration/github/oauth`
+
+**Задача:** обработать OAuth callback для user-level authorization
+
+- Принять `code` от GitHub OAuth
+- Обменять code на tokens (access + refresh)
+- Сохранить `refreshToken` в `user.githubAuthorizations[]` (НЕ access token)
+- Redirect обратно в Garage
+
+#### II.2.4. Обновить `GET /integration/github/repositories`
+
+**Было:** принимает `projectId`, берёт `installationId` из project
+
+**Стало:** принимает `workspaceId` (и опционально `installationId`, если у workspace несколько installations)
+
+- Получить installations из workspace
+- Если одна installation → использовать её
+- Если несколько → принять `installationId` из query params
+- Получить installation token → запросить список репо → вернуть
+
+#### II.2.5. Добавить/обновить endpoint привязки репо к проекту
+
+**Задача:** `PUT /integration/github/repository?projectId=${projectId}` (или GraphQL мутация)
+
+- Принять: `projectId`, `installationId`, `repoId`, `repoFullName`, `repoLanguage`
+- Проверить, что installation принадлежит workspace проекта
+- Сохранить в `project.taskManager.config`:
+  - `installationId` (копия из workspace)
+  - `repoId`, `repoFullName`, `repoLanguage`
+  - `connectedAt`, `updatedAt`
+
+#### II.2.6. Обновить webhook handler `installation.deleted`
+
+**Было:** чистит только projects
+
+**Стало:** 
+1. Найти workspaces, содержащие installation с удалённым `installationId`
+2. Удалить entry из `workspace.integrations.github.installations[]`
+3. Найти projects с `taskManager.config.installationId` === deleted ID
+4. Удалить `taskManager` из этих projects
+5. Залогировать
+
+#### II.2.7. Обновить GitHubService (`kit/packages/github/src/service.ts`)
+
+> Единая реализация, используемая и в API, и в Workers. Экспортируется через `kit/packages/github/src/index.ts`.
+
+- Добавить метод `getUserInstallations(userAccessToken: string): Promise<Installation[]>` — запрос `GET /user/installations` по user OAuth token
+- Обновить метод `refreshUserToken` — сохранять обновлённый refresh token в `user.githubAuthorizations[]` (а не в project)
+- Добавить метод `findDelegate(workspaceId: string): Promise<DelegateUser | null>` — поиск delegate-пользователя для agent operations (см. II.3.4)
+- Обновить логику `assignCopilot`:
+  - Вызвать `findDelegate(workspaceId)` для поиска подходящего участника
+  - Взять `refreshToken` из delegate, получить ephemeral access token
+  - Выполнить assign
+
+#### II.2.8. Обновить GraphQL schema и resolvers
+
+- Добавить тип `GitHubInstallation` в GraphQL
+- Добавить поле `githubInstallations` в тип `Workspace` (или подтип `WorkspaceIntegrations`)
+- Обновить resolver для workspace, чтобы возвращать installations
+- Обновить мутацию `disconnectTaskManager`: теперь чистит только project-level config (installation в workspace остаётся)
+
+---
+
+### II.3. Workers — обновление task-manager worker
+
+> **Примечание:** и Workers, и API используют единую реализацию `GitHubService` из `kit/packages/github`.
+
+**Файлы:**
+- `workers/workers/task-manager/src/index.ts`
+- `kit/packages/github/src/service.ts` (общий сервис)
+
+#### II.3.1. Обновить получение installation token
+
+**Было:** берёт `installationId` из project
+
+**Стало:** то же самое — `installationId` по-прежнему доступен в `project.taskManager.config.installationId` (это копия). Worker **не нуждается** в запросах к workspace collection.
+
+> Изменений минимум — `installationId` копируется в project при привязке repo.
+
+#### II.3.2. Обновить логику назначения Copilot
+
+**Было:** берёт OAuth token из `project.taskManager.config.delegatedUser`
+
+**Стало:**
+1. По `workspaceId` проекта вызвать метод `findDelegate(workspaceId)` (см. II.3.4)
+2. Взять `refreshToken` из найденного delegate (`user.githubAuthorizations[]`)
+3. Сделать refresh → получить ephemeral access token
+4. Назначить Copilot
+
+- Нужен доступ к коллекции `users` из worker (добавить, если ещё нет)
+- Нужен доступ к коллекции `workspaces` для получения списка участников (или через project → workspaceId → workspace members)
+
+#### II.3.3. Обновить обработку ошибок delegate
+
+- Если ни у одного участника нет `githubAuthorizations` → записать в `workspace.integrations.github.installations[].delegatedUser.status = 'missing'`
+- Если токен отозван → обновить `status: 'revoked'` в `user.githubAuthorizations[]`
+
+#### II.3.4. Вынести поиск делегата в отдельный метод `findDelegate`
+
+**Задача:** инкапсулировать логику поиска delegate-пользователя для Copilot assignment.
+
+**Файлы:**
+- `kit/packages/github/src/service.ts` (или отдельный модуль в `kit/packages/github/src/`)
+
+**Текущая логика (MVP):**
+1. По `workspaceId` получить список участников workspace
+2. Найти любого участника с `user.githubAuthorizations` (`status: 'active'`)
+3. Вернуть delegate user (или `null`, если подходящий участник не найден)
+
+**Сигнатура:**
+```typescript
+/**
+ * Finds a delegate user who has an active GitHub authorization
+ * that can be used for agent operations (e.g. Copilot assignment).
+ *
+ * Current logic: picks any workspace member with active githubAuthorizations.
+ * Future: may support explicit delegate selection in project settings,
+ * priority rules, token health checks, etc.
+ */
+async findDelegate(workspaceId: string): Promise<DelegateUser | null>
+```
+
+**Почему отдельный метод:**
+- В будущем может появиться более продвинутая логика: явный выбор делегата в настройках проекта, приоритет по ролям, проверка health токена перед выбором, fallback на другого участника и т.д.
+- Единая точка входа для API и Worker
+
+---
+
+### II.4. Garage (Frontend) — обновление UI
+
+**Файлы:**
+- `garage/src/components/project/settings/TaskManagerIntegration.vue`
+- `garage/src/types/` (обновить типы)
+- `garage/src/api/` (обновить GraphQL queries)
+
+#### II.4.1. Обновить логику страницы Task Manager Integration
+
+**Было:** всегда показывает кнопку "Connect GitHub Repository"
+
+**Стало:** 
+1. При открытии страницы — проверить, есть ли у workspace installations (через GraphQL query workspace)
+2. Если installations есть:
+   - Показать Repo Picker сразу (вместо кнопки Connect)
+   - Запросить список репо через `GET /integration/github/repositories?workspaceId=...`
+3. Если installations нет:
+   - Показать кнопку "Connect GitHub Repository"
+   - При клике → `GET /integration/github/connect?workspaceId=...&projectId=...`
+
+#### II.4.2. Обновить URL для connect endpoint
+
+**Было:** `/integration/github/connect?projectId=<projectId>`
+
+**Стало:** `/integration/github/connect?workspaceId=<workspaceId>&projectId=<projectId>`
+
+#### II.4.3. Обновить URL для repositories endpoint
+
+**Было:** `/integration/github/repositories?projectId=<projectId>`
+
+**Стало:** `/integration/github/repositories?workspaceId=<workspaceId>`
+
+Если у workspace несколько installations — добавить UI для выбора installation/account.
+
+#### II.4.4. Обновить TypeScript типы
+
+- Добавить типы `GitHubInstallation`, `WorkspaceIntegrations` в типы workspace
+- Добавить `githubAuthorizations` в типы user (если используется на фронте)
+- Обновить типы project: убрать `delegatedUser` из config
+
+#### II.4.5. Обновить GraphQL queries
+
+- Добавить query для получения `workspace.integrations.github.installations`
+- Обновить существующие queries, если они зависели от `project.taskManager.config.delegatedUser`
+
+---
+
+### ~~II.5. Database migration~~ — не требуется
+
+> Фича ещё не в релизе, данных для миграции нет. Новая структура хранения будет использоваться с нуля.
+
+---
+
+### II.6. Порядок выполнения рефакторинга
+
+Рекомендуемый порядок:
+
+1. **II.1 Types** — обновить типы (workspace, user, project)
+2. **II.2.1–II.2.5 API routes** — обновить connect, callback, repositories, repo binding endpoints
+3. **II.2.6 Webhook** — обновить handler `installation.deleted`
+4. **II.2.7–II.2.8 GitHubService + GraphQL** — обновить `kit/packages/github`, GraphQL schema
+5. **II.4 Garage** — обновить UI (connect логика, repo picker, типы)
+6. **II.3 Workers** — обновить логику Copilot assignment
+7. **Тестирование всех сценариев** — A, B, C (см. спецификацию, секция 10)
+
+---
+
+## III. THIRD ITERATION
+
+Задачи для следующей итерации (после рефакторинга).
+
+---
+
+### ~~III.1. Вынос GitHubService в общий пакет~~ — ✅ Выполнено
+
+**Связь с MVP:** 3.3
+
+> GitHubService уже вынесен в `kit/packages/github` (экспорт через `src/index.ts`, реализация в `src/service.ts`). И API, и Workers используют общую реализацию. Дублирование устранено.
+
+---
+
+### III.2. Кнопки "Create an Issue" и "Fix with Copilot" на странице Event (Garage)
 
 **Связь с MVP:** 1.7
 
@@ -1107,7 +1442,7 @@ yarn add @octokit/rest @octokit/auth-app @octokit/auth-oauth-app jsonwebtoken
 
 ---
 
-### II.2. Мутации createTaskForEvent и fixEventWithAgent (Garage + API)
+### III.3. Мутации createTaskForEvent и fixEventWithAgent (Garage + API)
 
 **Связь с MVP:** 1.8, 2.11, 2.12
 
@@ -1124,27 +1459,14 @@ yarn add @octokit/rest @octokit/auth-app @octokit/auth-oauth-app jsonwebtoken
 
 ---
 
-### II.3. Вынос GitHubService в @hawk.so/utils
-
-**Связь с MVP:** 3.3
-
-**Задача:** Устранить дублирование GitHubService между API и Workers
-
-**Действия:**
-- Создать пакет `@hawk.so/utils` (если ещё не существует)
-- Вынести общую логику GitHubService в пакет
-- Обновить API и Workers для использования общего сервиса
-
----
-
-### II.4. Улучшения выбора репозитория (Garage + API)
+### III.4. Улучшения выбора репозитория (Garage + API)
 
 **Связь с MVP:** 1.3, endpoint списка репозиториев
 
 **Задача:** Улучшить UX компонента выбора репозитория
 
 **Файлы:**
-- `api/src/integrations/github/` — endpoint или метод `getRepositoriesForInstallation`
+- `kit/packages/github/src/service.ts` — метод `getRepositoriesForInstallation`
 - `garage/src/components/project/settings/TaskManagerIntegration.vue`
 
 **Действия:**
@@ -1186,7 +1508,16 @@ yarn add @octokit/rest @octokit/auth-app @octokit/auth-oauth-app jsonwebtoken
 - ✅ Worker: Автоматическое создание задач работает по расписанию
 - ✅ Webhook: Обработка `installation.deleted`
 
-**Вторая итерация (раздел II):**
+**Рефакторинг (раздел II):**
+- Installations хранятся на уровне workspace (`workspace.integrations.github.installations[]`)
+- OAuth данные хранятся на уровне user (`user.githubAuthorizations[]`)
+- `installationId` в project — копия из workspace
+- Подключение другого репо к другому проекту в том же workspace работает без GitHub install screen
+- Подключение репо к проекту в другом workspace работает через OAuth + `GET /user/installations`
+- Worker корректно находит delegate для Copilot assignment через `user.githubAuthorizations`
+
+**Третья итерация (раздел III):**
+- ~~Вынос GitHubService в общий пакет~~ — ✅ выполнено (`kit/packages/github`)
 - Кнопки "Create an Issue" и "Fix with Copilot"
 - Мутации `createTaskForEvent` и `fixEventWithAgent`
 - Улучшения выбора репозитория (сортировка, иконки, CodeX Ui Popover + Context Menu)

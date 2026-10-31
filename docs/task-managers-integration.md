@@ -37,7 +37,7 @@
 5. Enable Assign Agent to new tasks
 6. Hawk Worker "TaskManager" is running by schedule and creates tasks for events with totalCount >= threshold
 7. Task is created by connected integration (GitHub) **using installation access token** (on behalf of GitHub App)
-8. Copilot is assigned to the task **using user-to-server OAuth token** (on behalf of authorized user)
+8. Copilot is assigned to the task **using user-to-server OAuth token** (on behalf of a delegate user from `user.githubAuthorizations`)
    - Note: Copilot assignment requires user-level permissions and cannot be done with installation tokens alone
 9. Copilot fixes the issue and opens a PR.
 10. User is needed to review the PR and merge it. 
@@ -50,7 +50,11 @@
 
 **Connect button**
 
-- Button: **Connect GitHub Repository**
+- If workspace has no GitHub installations:
+  - Button: **Connect GitHub Repository** → initiates GitHub App install flow
+- If workspace already has GitHub installations:
+  - Show **Repo Picker** directly (no install screen needed)
+  - User selects repository from the list of repositories available through existing installation(s)
 - After connection:
   - `Connected to owner/repo`
   - Actions: **Change**, **Disconnect**
@@ -92,7 +96,45 @@ Possible states:
 
 ## 4. Data Storage
 
-### 4.1 Project document (`projects`)
+### 4.1 Workspace document (`workspaces`)
+
+GitHub App installations are stored at the **workspace level**, because GitHub issues an `installationId` per organization/account — not per repository or per project. One workspace may have multiple installations (e.g. one for the client's GitHub org, another for a personal account).
+
+```ts
+workspace.integrations.github.installations = [
+  {
+    installationId: number,
+
+    /* where the GitHub App is installed */
+    account: {
+      id: number,
+      login: string,
+      type: 'User' | 'Organization'
+    },
+
+    /* who connected it (for audit) */
+    connectedByHawkUserId: string,
+    connectedAt: Date,
+    updatedAt: Date,
+
+    /* delegate for agent actions in Worker */
+    delegatedUser: {
+      hawkUserId: string,
+      githubUserId: number,
+      githubLogin: string,
+      status: 'active' | 'missing' | 'revoked'
+    }
+  }
+]
+```
+
+Why an array?
+- One workspace may need repos from different GitHub orgs or personal accounts.
+- Each installation represents a distinct GitHub App installation on a distinct account.
+
+---
+
+### 4.2 Project document (`projects`)
 
 Task manager configuration is stored directly in the project document using a universal structure.
 
@@ -105,7 +147,7 @@ projects[<projectId>].taskManager = {
 
   assignAgent: boolean,           // if true: assign an agent to newly created tasks (for GitHub: Copilot)
 
-  // runtime usage tracking for daily auto-task budget (Variant B)
+  // runtime usage tracking for daily auto-task budget
   usage: {
     dayStartUtc: Date,            // UTC day boundary (e.g. 2026-01-17T00:00:00.000Z)
     autoTasksCreated: number      // how many auto-created tasks were created since dayStartUtc
@@ -118,15 +160,46 @@ projects[<projectId>].taskManager = {
     // typed by `type`
 
     // github:
-    installationId: string,
+    installationId: string,       // ⚠️ copy from workspace.integrations.github.installations — for worker optimization
     repoId: string | number,
-    repoFullName: string
+    repoFullName: string,
+    repoLanguage?: string
   }
 }
 ```
+
+> **Note:** `installationId` in project config is a **copy** of the installation id stored in `workspace.integrations.github.installations`. This allows the Worker to operate per-project without additional joins/lookups to the workspaces collection.
+
 ---
 
-### 4.2 Events collection (`events:<projectId>`)
+### 4.3 User document (`users`)
+
+GitHub OAuth authorization data is stored at the **user level**. This allows any workspace the user belongs to to leverage their GitHub authorization for agent operations (e.g. Copilot assignment).
+
+```ts
+user.githubAuthorizations = [
+  {
+    githubUserId: number,
+    githubLogin: string,
+
+    refreshToken: string,
+    refreshTokenExpiresAt: Date,
+
+    tokenCreatedAt: Date,
+    tokenLastValidatedAt: Date | null,
+
+    status: 'active' | 'revoked'
+  }
+]
+```
+
+**Rules:**
+- `accessToken` is **not** stored — it is obtained via `refreshToken` each time an action is needed on behalf of the user (e.g. Copilot assignment).
+- GitHub may return a new `refreshToken` during refresh — it must be updated in the user document (token rotation).
+- `delegatedUser` in project config is **removed**; the Worker finds a delegate by looking up any team member who has `user.githubAuthorizations` with `status: 'active'`.
+---
+
+### 4.4 Events collection (`events:<projectId>`)
 
 Each Event may reference **one** external task via a universal structure.
 
@@ -349,7 +422,7 @@ The `createInstallationToken(installationId)` method is called **internally** by
 - Token creation requires:
   - GitHub App ID (`GITHUB_APP_ID`)
   - GitHub App Private Key (`GITHUB_PRIVATE_KEY`)
-  - Installation ID (stored in `project.taskManager.config.installationId`)
+  - Installation ID (stored in `workspace.integrations.github.installations[]`; copied to `project.taskManager.config.installationId` for worker optimization)
 
 **Token Request Flow:**
 
@@ -369,31 +442,33 @@ The `createInstallationToken(installationId)` method is called **internally** by
 
 **Token Lifecycle:**
 
-- User tokens are obtained through OAuth flow during GitHub App installation
-- Tokens have expiration dates and can be refreshed using refresh tokens
-- Tokens are stored in `project.taskManager.config.delegatedUser.accessToken`
+- User tokens are obtained through OAuth flow (during GitHub App installation or standalone OAuth)
+- Only `refreshToken` is stored persistently (in `user.githubAuthorizations[]`) — `accessToken` is ephemeral
+- `accessToken` is obtained via `refreshToken` each time an action is needed
 - Tokens are automatically refreshed when they expire or become invalid (401 response)
+- GitHub may rotate `refreshToken` during refresh — the new token must be saved
 
 **Token Usage:**
 
 1. **Before assigning Copilot** (`assignCopilot` method):
-   - Uses `delegatedUser.accessToken` from project configuration
-   - Uses the token to authenticate GraphQL mutation `addAssigneesToAssignable`
+   - Find a delegate user — any team member with `user.githubAuthorizations` (`status: 'active'`)
+   - Use `refreshToken` from `user.githubAuthorizations[]` to obtain an ephemeral `accessToken`
+   - Use the `accessToken` to authenticate GraphQL mutation `addAssigneesToAssignable`
    - Copilot assignment is performed **on behalf of the authorized user**
 
 **Token Refresh Flow:**
 
 1. When a 401 error is received during Copilot assignment, the system attempts to refresh the token
-2. Uses `refreshToken` from `delegatedUser.refreshToken` to obtain a new access token
-3. Updates `delegatedUser.accessToken` and `delegatedUser.refreshToken` in the project configuration
-4. Retries the original operation with the new token
+2. Uses `refreshToken` from `user.githubAuthorizations[]` to obtain a new access token
+3. Updates `refreshToken` (and `refreshTokenExpiresAt`) in the user document if GitHub returned a rotated token
+4. Retries the original operation with the new access token
 
 **OAuth Flow:**
 
-1. User installs GitHub App with "Request user authorization (OAuth) during installation" enabled
-2. GitHub redirects to `callbackUrl` with authorization code
+1. User installs GitHub App with "Request user authorization (OAuth) during installation" enabled, OR user goes through standalone OAuth flow
+2. GitHub redirects to `User authorization callback URL` with authorization code
 3. Hawk exchanges the code for access token and refresh token
-4. Tokens are stored in `project.taskManager.config.delegatedUser`
+4. `refreshToken` is stored in `user.githubAuthorizations[]`; `accessToken` is used in-memory only
 
 ---
 
@@ -424,15 +499,25 @@ The `createInstallationToken(installationId)` method is called **internally** by
 
 ## 9. API / Schema Changes (High-level)
 
+### Workspace-level
+
+- Add `integrations.github.installations[]` to Workspace document
+- HTTP endpoints:
+  - `GET /integration/github/connect?workspaceId=<workspaceId>` — initiate GitHub connection (checks for existing installations first)
+  - `GET /integration/github/callback?state=<state>&installation_id=<installation_id>` — handle GitHub App installation callback
+  - `GET /integration/github/oauth` — handle OAuth callback (user authorization)
+  - `GET /integration/github/repositories?workspaceId=<workspaceId>` — list repositories for workspace installations
+
 ### Project-level
 
-- Add `taskManager` configuration to Project
-- HTTP endpoints:
-  - `GET /integration/github/connect?projectId=<projectId>` — initiate GitHub connection
-  - `GET /integration/github/callback?state=<state>&installation_id=<installation_id>` — handle GitHub App installation callback
+- Add `taskManager` configuration to Project (with `installationId` as a copy from workspace)
 - Mutations (Project):
   - disconnectTaskManager
   - updateTaskManagerSettings
+
+### User-level
+
+- Add `githubAuthorizations[]` to User document
 
 ### Event-level
 
@@ -445,41 +530,156 @@ The `createInstallationToken(installationId)` method is called **internally** by
 
 ## 10. GitHub Connection Flow
 
-0. We need to create a GitHub App with the following settings:
-   - **Permissions:**
-     - Issues: Read, Write
-     - Actions: Read, Write
-     - Content: Read, Write
-     - Pull Requests: Read, Write
-     - Metadata: Read-only
-   - **User authorization callback URL:** `https://api.hawk.so/integration/github/oauth`
-     - This URL is used for OAuth flow to obtain user-to-server tokens
-   - **Setup URL:** Leave empty (not used)
-   - **Request user authorization (OAuth) during installation:** ✅ **Enable this option**
-     - This is required to obtain user-to-server OAuth tokens for Copilot assignment
-     - Without this, only installation tokens will be available, which cannot assign Copilot
-    
-1. Workspace admin clicks **Connect GitHub Repository** button in Garage
-2. Garage makes fetch request to Hawk API endpoint `/integration/github/connect?projectId=<projectId>` with Authorization header
-3. Hawk API generates GitHub App installation URL with state parameter (CSRF protection)
-   - URL format: `https://github.com/apps/<app-name>/installations/new?state=<state>`
-   - State is stored in Redis with TTL 15 minutes for CSRF protection
-4. Hawk API returns JSON response with `redirectUrl` field
-5. Garage redirects user to GitHub installation page using `window.location.href = redirectUrl`
-6. User is asked to install GitHub App and select repositories (GitHub allows selecting multiple repositories during installation)
-7. GitHub redirects to Hawk API callback endpoint `/integration/github/callback?state=<state>&installation_id=<installation_id>`
-8. Hawk API validates state parameter (retrieves from Redis and consumes it atomically)
-9. Hawk API uses `installation_id` from callback parameters to save configuration
-10. Hawk API saves the project taskManager configuration with installation ID (repoId and repoFullName are empty initially)
-11. Hawk API redirects to Garage with success message: `/project/<projectId>/settings/task-manager?success=true`
-12. Garage detects `success=true` parameter, then makes request to Hawk API endpoint `/integration/github/repositories?projectId=<projectId>` to get list of accessible repositories
-13. Hawk API retrieves `installationId` from project's `taskManager.config.installationId` stored in database
-14. Hawk API queries GitHub API for repositories accessible to the installation using installation access token
-15. Hawk API returns list of repositories (ephemeral data, not stored in database) to Garage
-16. Garage displays RepoPicker modal with list of repositories for user to select
-17. User selects a repository from the list
-18. Garage sends selected repository info to Hawk API (via GraphQL mutation `updateTaskManagerSettings` or new endpoint) to update `repoId` and `repoFullName` in project configuration
-19. GitHub integration is fully configured and ready to use
+### 10.0 Prerequisites
+
+We need to create a GitHub App with the following settings:
+- **Permissions:**
+  - Issues: Read, Write
+  - Actions: Read, Write
+  - Content: Read, Write
+  - Pull Requests: Read, Write
+  - Metadata: Read-only
+- **User authorization callback URL:** `https://api.hawk.so/integration/github/oauth`
+  - This URL is used for OAuth flow to obtain user-to-server tokens
+- **Setup URL:** Leave empty (not used)
+- **Request user authorization (OAuth) during installation:** ✅ **Enable this option**
+  - This is required to obtain user-to-server OAuth tokens for Copilot assignment
+  - Without this, only installation tokens will be available, which cannot assign Copilot
+
+---
+
+### 10.A First GitHub connection in workspace (no installations in W1)
+
+Scenario: User clicks **Connect GitHub** in project P1-1 of workspace W1 and no GitHub installations exist in W1 yet.
+
+1. UI → API: `GET /integration/github/connect?workspaceId=${workspaceId}`
+2. API checks `workspace.integrations.github.installations` — empty
+3. API redirects user to GitHub App install URL: `/apps/<slug>/installations/new?state=...`
+4. User installs the GitHub App on their org/account and selects repositories
+5. GitHub redirects to Setup URL / callback handler
+6. API receives `installation_id`, queries GitHub for installation metadata (account login/type/id)
+7. API saves a new entry in `workspace.integrations.github.installations[]`
+8. API redirects back to Garage
+9. UI → API: `GET /integration/github/repositories?workspaceId=${workspaceId}` (list available repos via GitHub API)
+10. User selects a repository from the picker
+11. UI → API: `PUT /integration/github/repository?projectId=${projectId}` (or GraphQL mutation)
+12. API saves in `projects.P1-1.taskManager.config`:
+    - `repoId`, `repoFullName`, `repoLanguage`
+    - `installationId` (copy from workspace)
+    - `connectedAt`, `updatedAt`
+
+---
+
+### 10.B Another project in the same workspace (installations already exist in W1)
+
+Scenario: User opens Task Manager settings for project P1-2 in workspace W1. GitHub App is already installed in W1.
+
+> **UI change:** if `workspace.integrations.github.installations.length > 0`, show **Repo Picker** directly instead of "Connect GitHub" button.
+
+1. UI detects existing installations in the workspace
+2. UI → API: `GET /integration/github/repositories?workspaceId=${workspaceId}` (repos for the chosen installation)
+3. UI opens Repo Picker immediately
+4. User selects a repository
+5. UI → API: `PUT /integration/github/repository?projectId=${projectId}`
+6. Project P1-2 is saved with repo binding + `installationId` (copy)
+
+> No GitHub install screen is needed or shown.
+
+---
+
+### 10.C Another workspace (W2)
+
+Scenario: User opens Task Manager settings for project P2-1 in workspace W2.
+
+**Scenario C.1: W2 has no installations yet**
+
+1. UI → API: `GET /integration/github/connect?workspaceId=${workspaceId}` for W2
+2. API checks W2 — no installations
+3. API checks if the current user has `user.githubAuthorizations` (OAuth):
+   - **If OAuth exists:** API calls GitHub API `GET /user/installations` using the user's OAuth token to discover existing installations
+   - **If OAuth is missing:** API redirects user to GitHub OAuth (not app install), obtains OAuth, then calls `GET /user/installations`
+4. Branching:
+   - **If installations are found** (user already installed the app on some org/account):
+     1. User selects the installation/account (if multiple)
+     2. API saves the selected installation in `workspace.integrations.github.installations[]` (W2)
+     3. Repo Picker opens → bind repo in P2-1
+   - **If no installations found** (app not installed anywhere):
+     1. User is redirected to GitHub App install page
+     2. After install, GitHub calls Setup URL
+     3. API receives `installationId`, saves installation in W2
+     4. Repo Picker opens → bind repo in P2-1
+
+**Scenario C.2: W2 already has installations**
+
+Same as flow B: Repo Picker → bind.
+
+---
+
+### 10.D Worker: auto-create Issue
+
+1. Worker selects projects where:
+   - `taskManager.type === 'github'`
+   - `autoTaskEnabled === true`
+   - repo is bound (`repoFullName` exists)
+2. Checks `usage.autoTasksCreated` vs `MAX_AUTO_TASKS_PER_DAY` (UTC day boundary)
+3. Finds events matching conditions:
+   - `taskManagerItem` does not exist
+   - `totalCount >= taskThresholdTotalCount`
+   - event timestamp >= `connectedAt`
+4. Obtains installation token from the project's `installationId` (which is a copy from workspace)
+5. Creates GitHub Issue via installation token (on behalf of GitHub App)
+6. Writes `taskManagerItem` into event document (`createdBy: 'auto'`)
+7. Atomically increments `project.taskManager.usage.autoTasksCreated`
+
+---
+
+### 10.E Worker: auto-assign Copilot
+
+> This flow is a continuation of 10.D.
+
+1. Worker checks `assignAgent === true` in project config
+2. Finds a delegate — any team member with `user.githubAuthorizations` where `status: 'active'`
+3. Takes `refreshToken` from `user.githubAuthorizations[]`
+4. Refreshes → obtains ephemeral `accessToken` (in memory only)
+5. Calls GitHub API to assign agent (Copilot) to the issue using the user's access token
+6. Updates `event.taskManagerItem.assignee = 'copilot'` (best-effort)
+
+---
+
+### 10.F API: manual create Issue (button on Event page)
+
+1. UI → API: `Event.createTaskForEvent(eventId)`
+2. API checks: repo is bound, `taskManagerItem` does not exist
+3. Gets installation token from project's `installationId`
+4. Creates issue via installation token
+5. Writes `taskManagerItem` with `createdBy: 'manual'`
+6. Returns issue link/number
+
+---
+
+### 10.G API: manual assign Copilot ("Fix with Copilot" button)
+
+1. UI → API: `Event.fixEventWithCopilot(eventId)`
+2. If no issue exists → creates one first (as in 10.F)
+3. Checks if the current user (or a delegate) has `user.githubAuthorizations`:
+   - If missing → returns `"need authorization"` with OAuth link
+4. Refreshes token → obtains ephemeral access token
+5. Assigns Copilot to the issue
+6. Updates `taskManagerItem.assignee = 'copilot'`
+
+---
+
+### 10.H Edit installation (grant access to more repos)
+
+Scenario: The GitHub App was installed with access to only one repo; user needs to add another.
+
+1. In Repo Picker the needed repo is missing
+2. Hawk shows CTA: **Grant access to more repositories**
+3. CTA links to: `https://github.com/apps/<slug>/installations/<installation_id>`
+4. User adds repositories in GitHub settings (Only selected repositories → select more)
+5. Returns to Hawk and clicks **Refresh repositories**
+6. UI → API: `GET /integration/github/repositories` again — returns updated list
+7. User selects the new repo → bind to project
 
 ---
 
@@ -487,7 +687,7 @@ The `createInstallationToken(installationId)` method is called **internally** by
 
 GitHub App sends webhook events to Hawk API for tracking installation changes.
 
-### 10.1 Webhook Endpoint
+### 11.1 Webhook Endpoint
 
 **Endpoint:** `POST /integration/github/webhook`
 
@@ -496,21 +696,24 @@ GitHub App sends webhook events to Hawk API for tracking installation changes.
 - Signature is provided in `X-Hub-Signature-256` header
 - Webhook secret must match `GITHUB_WEBHOOK_SECRET` environment variable
 
-### 10.2 Supported Events
+### 11.2 Supported Events
 
-#### 10.2.1 `installation.deleted`
+#### 11.2.1 `installation.deleted`
 
 Triggered when GitHub App installation is deleted from a repository or organization.
 
 **Handler Logic:**
 
 1. Receive webhook payload with `action: 'deleted'` and `installation.id`
-2. Find all projects where `taskManager.config.installationId` matches the deleted installation ID
-3. Remove `taskManager` configuration from these projects
-4. Log the removal for audit purposes
+2. Find all workspaces where `integrations.github.installations[]` contains the matching `installationId`
+3. Remove the installation entry from `workspace.integrations.github.installations[]`
+4. Find all projects where `taskManager.config.installationId` matches the deleted installation ID
+5. Remove `taskManager` configuration from these projects
+6. Log the removal for audit purposes
 
 **Result:** 
-- Projects lose their GitHub integration configuration
+- Workspace loses the installation entry
+- Projects that used this installation lose their GitHub integration configuration
 - Auto task creation stops for these projects
 - Existing `taskManagerItem` references in Events remain intact (historical data)
 
