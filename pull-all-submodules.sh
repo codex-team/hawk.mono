@@ -1,2 +1,3 @@
 #!/bin/bash
-git submodule foreach git pull origin master
+echo "Updating all submodules from their configured remote branches..."
+git submodule update --init --remote --recursive
